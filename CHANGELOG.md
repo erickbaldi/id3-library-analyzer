@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 - 2026-12-10
+
+### Added
+- Stato delle scansioni: RUNNING, COMPLETED, PARTIAL e FAILED.
+- Migrazione SQLite compatibile con il database precedente.
+- Controllo MISSING indipendente per libreria.
+- Inclusione delle directory nascoste.
+- Rilevamento delle directory simboliche e scansioni incomplete.
+- Protezione dai falsi MISSING in caso di errori ID3.
+- Aggregazione anomalie tramite SQLite JSON1.
+- Test di sicurezza per errori, migrazioni e completezza.
+
+### Safety
+- Registrazione delle eccezioni impreviste nelle sessioni.
+- Nessuna modifica automatica ai file musicali.
+
 ## 0.1.0 - 2026-12-10
 
 ### Added
