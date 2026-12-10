@@ -1,0 +1,50 @@
+# Dati e database
+data/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Configurazioni locali e segreti
+config/*.json
+!config/library.example.json
+.env
+.env.*
+*.ini
+*credentials*
+*password*
+
+# Ambienti e cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Log, report e file transitori
+logs/
+reports/
+*.log
+*.pid
+*.partial
+*.tmp
+
+# Backup e versioni storiche
+*.pre*
+*.bak
+*.backup
+*.tar
+*.tar.gz
+
+# Editor e sistema
+.DS_Store
+.vscode/
+.idea/
+
+# Artefatti build Python
+*.egg-info/
+build/
+dist/

@@ -1,0 +1,349 @@
+import os
+import json
+import sqlite3
+import time
+from pathlib import Path
+from collections import Counter
+from mutagen.id3 import ID3, ID3NoHeaderError
+
+FIELDS = {
+    "TIT2": "title", "TPE1": "artist", "TPE2": "album_artist",
+    "TALB": "album", "TRCK": "track", "TPOS": "disc",
+    "TDRC": "date", "TDRL": "release_date", "TDOR": "original_date",
+    "TCON": "genre"
+}
+
+def text_value(frame):
+    value = getattr(frame, "text", None)
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [str(x) for x in value]
+    return str(value)
+
+def safe_frame_value(frame):
+    """Serializza metadati senza mai includere payload binari."""
+    value = text_value(frame)
+
+    if value is not None:
+        metadata = {}
+        for attr in ("desc", "lang"):
+            v = getattr(frame, attr, None)
+            if v is not None:
+                metadata[attr] = str(v)
+        return {"text": value, **metadata} if metadata else value
+
+    if type(frame).__name__ == "UFID":
+        owner = str(getattr(frame, "owner", ""))
+        data = getattr(frame, "data", b"")
+        if owner == "http://musicbrainz.org" and isinstance(data, bytes):
+            try:
+                return {"owner": owner, "identifier": data.decode("ascii")}
+            except UnicodeDecodeError:
+                pass
+
+    url = getattr(frame, "url", None)
+    if url is not None:
+        return {"url": str(url)}
+
+    metadata = {"frame_class": type(frame).__name__}
+
+    for attr in ("desc", "lang", "mime", "owner", "email"):
+        v = getattr(frame, attr, None)
+        if v is not None:
+            metadata[attr] = str(v)
+
+    data = getattr(frame, "data", None)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        metadata["data_length"] = len(data)
+
+    return metadata
+
+def inspect_mp3(path):
+    result = {v: "" for v in FIELDS.values()}
+    frames, custom, anomalies = {}, {}, []
+
+    try:
+        tags = ID3(str(path))
+    except ID3NoHeaderError:
+        tags = None
+        anomalies.append("ID3_TAG_MISSING")
+    except Exception as exc:
+        return {
+            "status": "ERROR", "error": str(exc)[:500],
+            "fields": result, "frames": {},
+            "anomalies": ["ID3_READ_ERROR"]
+        }
+
+    counts = Counter()
+
+    if tags is not None:
+        for key, frame in tags.items():
+            frame_id = getattr(frame, "FrameID", key.split(":")[0])
+            counts[frame_id] += 1
+
+            # Le copertine sono conteggiate ma mai serializzate.
+            if frame_id == "APIC":
+                continue
+
+            value = safe_frame_value(frame)
+            frames.setdefault(frame_id, []).append(value)
+
+            if frame_id in FIELDS:
+                values = text_value(frame)
+                if values is not None:
+                    if not isinstance(values, list):
+                        values = [values]
+                    result[FIELDS[frame_id]] = " / ".join(values)
+
+            if frame_id == "UFID":
+                owner = str(getattr(frame, "owner", ""))
+                raw = getattr(frame, "data", b"")
+                if owner == "http://musicbrainz.org" and isinstance(raw, bytes):
+                    try:
+                        custom["MusicBrainz Recording Id"] = raw.decode("ascii")
+                    except UnicodeDecodeError:
+                        pass
+
+            if frame_id == "TXXX":
+                desc = str(getattr(frame, "desc", "")).strip()
+                custom[desc] = text_value(frame)
+
+    result["musicbrainz"] = custom
+    result["frame_counts"] = dict(counts)
+    result["apic_count"] = counts.get("APIC", 0)
+    result["comment_count"] = counts.get("COMM", 0)
+    result["uslt_count"] = counts.get("USLT", 0)
+    result["sylt_count"] = counts.get("SYLT", 0)
+
+    if not result["title"]:
+        anomalies.append("MISSING_TITLE")
+    if not result["artist"]:
+        anomalies.append("MISSING_ARTIST")
+    if not result["album"]:
+        anomalies.append("MISSING_ALBUM")
+    if not result["track"]:
+        anomalies.append("MISSING_TRACK")
+    elif not str(result["track"]).split("/")[0].strip().isdigit():
+        anomalies.append("INVALID_TRACK")
+    if not result["album_artist"]:
+        anomalies.append("MISSING_ALBUM_ARTIST")
+    if not result["date"]:
+        anomalies.append("MISSING_TDRC")
+    if not custom:
+        anomalies.append("NO_TXXX_MUSICBRAINZ_DATA")
+
+    return {
+        "status": "OK", "error": "", "fields": result,
+        "frames": frames, "anomalies": anomalies
+    }
+
+def init_db(db):
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db, timeout=60)
+    con.execute("PRAGMA journal_mode=DELETE")
+    con.execute("PRAGMA synchronous=FULL")
+    con.execute("PRAGMA busy_timeout=60000")
+
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS files (
+      path TEXT PRIMARY KEY, library TEXT, size INTEGER, mtime_ns INTEGER,
+      status TEXT, fields_json TEXT, frames_json TEXT, anomalies_json TEXT,
+      error TEXT, last_seen_run INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS scan_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, started TEXT, finished TEXT,
+      scanned INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0,
+      errors INTEGER DEFAULT 0, missing INTEGER DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_files_library ON files(library);
+    CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+    """)
+    con.commit()
+    return con
+
+def run_scan(config):
+    # Preflight: impedisce scansioni su mount CIFS assenti.
+    for lib in config["libraries"]:
+        root = Path(lib["path"])
+        if not root.is_dir():
+            raise RuntimeError("Libreria non accessibile: " + str(root))
+        if config.get("require_mount", False) and not os.path.ismount(root):
+            raise RuntimeError("MOUNT ASSENTE: " + str(root))
+
+    db_path = Path(config["database"])
+    report_dir = Path(config["report_dir"])
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    con = init_db(db_path)
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
+    run_id = con.execute(
+        "INSERT INTO scan_runs(started) VALUES(?)", (started,)
+    ).lastrowid
+
+    scanned = skipped = errors = 0
+    traversal_errors = 0
+    started_at = time.time()
+
+    def walk_error(exc):
+        nonlocal traversal_errors, errors
+        traversal_errors += 1
+        errors += 1
+        print("ERRORE DIRECTORY:", str(exc), flush=True)
+
+    try:
+        for lib in config["libraries"]:
+            root = Path(lib["path"])
+            print("LIBRERIA:", lib["name"], root, flush=True)
+
+            for current, dirs, files in os.walk(
+                root, followlinks=False, onerror=walk_error
+            ):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+
+                for name in files:
+                    if Path(name).suffix.lower() not in config.get(
+                        "extensions", [".mp3"]
+                    ):
+                        continue
+
+                    path = Path(current) / name
+
+                    try:
+                        st = path.stat()
+                        old = con.execute(
+                            "SELECT size,mtime_ns,status FROM files WHERE path=?",
+                            (str(path),)
+                        ).fetchone()
+
+                        if old and old[:2] == (
+                            st.st_size, st.st_mtime_ns
+                        ) and old[2] != "MISSING":
+                            con.execute(
+                                """UPDATE files SET last_seen_run=?,library=?
+                                   WHERE path=?""",
+                                (run_id, lib["name"], str(path))
+                            )
+                            skipped += 1
+                            continue
+
+                        data = inspect_mp3(path)
+                        errors += data["status"] == "ERROR"
+
+                        con.execute("""
+                        INSERT INTO files(
+                          path,library,size,mtime_ns,status,fields_json,
+                          frames_json,anomalies_json,error,last_seen_run
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(path) DO UPDATE SET
+                          library=excluded.library,size=excluded.size,
+                          mtime_ns=excluded.mtime_ns,status=excluded.status,
+                          fields_json=excluded.fields_json,
+                          frames_json=excluded.frames_json,
+                          anomalies_json=excluded.anomalies_json,
+                          error=excluded.error,
+                          last_seen_run=excluded.last_seen_run
+                        """, (
+                            str(path), lib["name"], st.st_size, st.st_mtime_ns,
+                            data["status"],
+                            json.dumps(data["fields"], ensure_ascii=False),
+                            json.dumps(data["frames"], ensure_ascii=False),
+                            json.dumps(data["anomalies"], ensure_ascii=False),
+                            data["error"], run_id
+                        ))
+                        scanned += 1
+
+                        if (scanned + skipped) % 1000 == 0:
+                            con.commit()
+                            print(
+                                "PROGRESSO:", scanned + skipped,
+                                "letti/aggiornati; nuovi o modificati:", scanned,
+                                "invariati:", skipped, flush=True
+                            )
+
+                    except OSError as exc:
+                        errors += 1
+                        traversal_errors += 1
+                        print(
+                            "ERRORE ACCESSO:", str(path), str(exc)[:200],
+                            flush=True
+                        )
+
+                con.commit()
+
+        # Non dichiarare file mancanti se la lettura non è stata completa.
+        if traversal_errors == 0:
+            con.execute("""
+              UPDATE files SET status='MISSING'
+              WHERE last_seen_run != ? AND status != 'MISSING'
+            """, (run_id,))
+            print("CONTROLLO MISSING: COMPLETO", flush=True)
+        else:
+            print(
+                "ATTENZIONE: CONTROLLO MISSING SALTATO; "
+                "errori filesystem:", traversal_errors, flush=True
+            )
+
+        missing = con.execute(
+            "SELECT COUNT(*) FROM files WHERE status='MISSING'"
+        ).fetchone()[0]
+
+        finished = time.strftime("%Y-%m-%d %H:%M:%S")
+        con.execute("""
+          UPDATE scan_runs SET finished=?,scanned=?,skipped=?,
+          errors=?,missing=? WHERE id=?
+        """, (finished, scanned, skipped, errors, missing, run_id))
+        con.commit()
+
+        total = con.execute(
+            "SELECT COUNT(*) FROM files"
+        ).fetchone()[0]
+
+        statuses = dict(con.execute(
+            "SELECT status,COUNT(*) FROM files GROUP BY status"
+        ).fetchall())
+
+        anomaly_counts = Counter()
+        for (raw,) in con.execute(
+            "SELECT anomalies_json FROM files WHERE status='OK'"
+        ):
+            try:
+                anomaly_counts.update(json.loads(raw or "[]"))
+            except (ValueError, TypeError):
+                anomaly_counts["INVALID_ANOMALY_JSON"] += 1
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        report = report_dir / f"AUDIT-ID3-{stamp}.txt"
+
+        with report.open("w", encoding="utf-8") as out:
+            out.write("ID3 LIBRARY ANALYZER - INVENTARIO\n")
+            out.write(f"INIZIO: {started}\nFINE: {finished}\n")
+            out.write(f"FILE TOTALI DATABASE: {total}\n")
+            out.write(f"NUOVI/MODIFICATI: {scanned}\nINVARIATI: {skipped}\n")
+            out.write(f"ERRORI: {errors}\nMISSING: {missing}\n")
+            out.write(
+                f"CONTROLLO COMPLETEZZA: "
+                f"{'COMPLETO' if traversal_errors == 0 else 'INCOMPLETO'}\n"
+            )
+            out.write("\nSTATI:\n")
+            for k, v in sorted(statuses.items()):
+                out.write(f"{k}: {v}\n")
+            out.write("\nANOMALIE:\n")
+            for k, v in anomaly_counts.most_common():
+                out.write(f"{k}: {v}\n")
+            out.write("\nLIBRERIE:\n")
+            for row in con.execute(
+                "SELECT library,COUNT(*) FROM files GROUP BY library"
+            ):
+                out.write(f"{row[0]}: {row[1]}\n")
+
+        print("SCANSIONE COMPLETATA")
+        print("FILE DATABASE:", total)
+        print("NUOVI/MODIFICATI:", scanned, "INVARIATI:", skipped)
+        print("ERRORI:", errors, "NON PRESENTI:", missing)
+        print("DURATA_SEC:", round(time.time() - started_at, 1))
+        print("REPORT:", report)
+        return report
+
+    finally:
+        con.close()

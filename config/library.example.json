@@ -1,0 +1,11 @@
+{
+  "libraries": [
+    {"name": "ERICK1", "path": "/mnt/music1"},
+    {"name": "ERICK2", "path": "/mnt/music2"}
+  ],
+  "database": "/mnt/nfs_client/id3-library-analyzer-data/library.sqlite3",
+  "report_dir": "/mnt/nfs_client/id3-library-analyzer-reports",
+  "extensions": [".mp3"],
+  "read_only": true,
+  "require_mount": true
+}
