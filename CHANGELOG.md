@@ -1,3 +1,14 @@
+## 0.3.0 - 2026-12-10
+
+### Added
+- Test automatici della scansione incrementale.
+- Verifica che i file invariati non vengano riletti da Mutagen.
+- Verifica della rilettura di file modificati e nuovi.
+- Test di protezione dai falsi MISSING in caso di errori CIFS.
+
+### Tests
+- Suite automatica: 13 test superati.
+
 # Changelog
 
 ## 0.2.0 - 2026-12-10

@@ -178,5 +178,80 @@ class ScanSafetyTests(unittest.TestCase):
 
 
 
+    def test_incremental_skips_unchanged_files(self):
+        import os
+        import id3_analyzer.scanner as scanner
+
+        root = self.base / "incremental"
+        track = root / "track.mp3"
+        new_track = root / "new_track.mp3"
+        self.make_mp3(track)
+
+        self.scan([("ERICK1", root)])
+
+        # La seconda scansione non deve leggere nuovamente il file.
+        with patch(
+            "id3_analyzer.scanner.inspect_mp3",
+            wraps=scanner.inspect_mp3
+        ) as mocked:
+            self.scan([("ERICK1", root)])
+            mocked.assert_not_called()
+
+        with sqlite3.connect(self.db) as con:
+            row = con.execute(
+                "SELECT scanned, skipped FROM scan_runs "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        self.assertEqual(row, (0, 1))
+
+        # Modifica forzata del timestamp e aggiunta di un nuovo file.
+        self.make_mp3(track)
+        st = track.stat()
+        os.utime(track, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        self.make_mp3(new_track)
+
+        with patch(
+            "id3_analyzer.scanner.inspect_mp3",
+            wraps=scanner.inspect_mp3
+        ) as mocked:
+            self.scan([("ERICK1", root)])
+            self.assertEqual(mocked.call_count, 2)
+
+        with sqlite3.connect(self.db) as con:
+            row = con.execute(
+                "SELECT scanned, skipped FROM scan_runs "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        self.assertEqual(row, (2, 0))
+        self.assertEqual(self.status(track), "OK")
+        self.assertEqual(self.status(new_track), "OK")
+
+    def test_traversal_error_prevents_false_missing(self):
+        root = self.base / "incomplete"
+        track = root / "track.mp3"
+        self.make_mp3(track)
+        self.scan([("ERICK1", root)])
+
+        def failing_walk(path, followlinks=False, onerror=None):
+            if onerror:
+                onerror(PermissionError("errore CIFS simulato"))
+            yield str(root), [], []
+
+        with patch(
+            "id3_analyzer.scanner.os.walk",
+            side_effect=failing_walk
+        ):
+            report = self.scan([("ERICK1", root)])
+
+        self.assertEqual(self.status(track), "OK")
+        self.assertIn("INCOMPLETO", report.read_text(encoding="utf-8"))
+
+        with sqlite3.connect(self.db) as con:
+            status = con.execute(
+                "SELECT status FROM scan_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+        self.assertEqual(status, "PARTIAL")
+
+
 if __name__ == "__main__":
     unittest.main()
