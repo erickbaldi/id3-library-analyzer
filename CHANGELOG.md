@@ -1,3 +1,15 @@
+## 0.5.0 - 2026-12-10
+
+### Added
+- Lock esclusivo locale per impedire scansioni concorrenti.
+- Retry limitati sui commit SQLite in caso di lock transitori.
+- Timeout SQLite ridotto a 15 secondi.
+- Diagnostica esplicita in caso di errore nel recupero dello stato FAILED.
+- Quattro test dedicati a lock e retry.
+
+### Tests
+- Suite automatica: 18 test superati.
+
 ## 0.3.0 - 2026-12-10
 
 ### Added

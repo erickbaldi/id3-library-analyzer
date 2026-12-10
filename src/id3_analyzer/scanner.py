@@ -142,12 +142,66 @@ def inspect_mp3(path):
         "frames": frames, "anomalies": anomalies
     }
 
+
+def commit_sqlite(con, attempts=4):
+    """Retry limitati per lock transitori SQLite."""
+    for attempt in range(attempts):
+        try:
+            con.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", None)
+            locked = (
+                code is not None
+                and (code & 0xFF) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED
+                )
+            ) or "database is locked" in str(exc).lower()
+
+            if not locked or attempt == attempts - 1:
+                raise
+
+            delay = 1 << attempt
+            print(
+                f"SQLITE LOCK: tentativo {attempt + 1}/{attempts}, "
+                f"attesa {delay}s",
+                flush=True
+            )
+            time.sleep(delay)
+
+
+def acquire_scan_lock(path):
+    """Lock esclusivo locale DietPi, indipendente dal volume NTFS."""
+    import fcntl
+
+    lock_path = Path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+
+    try:
+        fcntl.flock(
+            handle.fileno(),
+            fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError(
+            "SCANNER GIA' ATTIVO: lock occupato: " + str(lock_path)
+        )
+
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()) + "\n")
+    handle.flush()
+    return handle
+
+
 def init_db(db):
     db.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db, timeout=60)
+    con = sqlite3.connect(db, timeout=15)
     con.execute("PRAGMA journal_mode=DELETE")
     con.execute("PRAGMA synchronous=FULL")
-    con.execute("PRAGMA busy_timeout=60000")
+    con.execute("PRAGMA busy_timeout=15000")
 
     con.executescript("""
     CREATE TABLE IF NOT EXISTS files (
@@ -173,10 +227,10 @@ def init_db(db):
         )
     if "detail" not in columns:
         con.execute("ALTER TABLE scan_runs ADD COLUMN detail TEXT")
-    con.commit()
+    commit_sqlite(con)
     return con
 
-def run_scan(config):
+def _run_scan_locked(config):
     libraries = config["libraries"]
     names = [lib["name"] for lib in libraries]
 
@@ -211,7 +265,7 @@ def run_scan(config):
     run_id = con.execute(
         "INSERT INTO scan_runs(started) VALUES(?)", (started,)
     ).lastrowid
-    con.commit()
+    commit_sqlite(con)
 
     scanned = skipped = errors = 0
     traversal_errors = 0
@@ -338,7 +392,7 @@ def run_scan(config):
                         scanned += 1
 
                         if (scanned + skipped) % 1000 == 0:
-                            con.commit()
+                            commit_sqlite(con)
                             print(
                                 "PROGRESSO:", scanned + skipped,
                                 "| NUOVI/MODIFICATI:", scanned,
@@ -355,7 +409,7 @@ def run_scan(config):
                             flush=True
                         )
 
-                con.commit()
+                commit_sqlite(con)
 
             if library_errors == 0:
                 con.execute("""
@@ -373,7 +427,7 @@ def run_scan(config):
                     flush=True
                 )
 
-            con.commit()
+            commit_sqlite(con)
 
         missing = con.execute(
             "SELECT COUNT(*) FROM files WHERE status='MISSING'"
@@ -388,7 +442,7 @@ def run_scan(config):
             "PARTIAL" if incomplete_libraries else "COMPLETED",
             run_id
         ))
-        con.commit()
+        commit_sqlite(con)
 
         total = con.execute(
             "SELECT COUNT(*) FROM files"
@@ -475,9 +529,22 @@ def run_scan(config):
                 (type(exc).__name__ + ": " + str(exc))[:1000],
                 run_id
             ))
-            con.commit()
-        except Exception:
-            con.rollback()
+            commit_sqlite(con)
+        except Exception as recovery_exc:
+            print(
+                "ERRORE RECUPERO STATO FAILED:",
+                type(recovery_exc).__name__,
+                str(recovery_exc)[:500],
+                flush=True
+            )
+            try:
+                con.rollback()
+            except Exception as rollback_exc:
+                print(
+                    "ERRORE ROLLBACK:",
+                    str(rollback_exc)[:300],
+                    flush=True
+                )
 
         # Report diagnostico indipendente dal report di audit finale.
         try:
@@ -521,3 +588,22 @@ def run_scan(config):
         for sig, old_handler in previous_signal_handlers.items():
             signal.signal(sig, old_handler)
         con.close()
+
+
+def run_scan(config):
+    lock_path = config.get(
+        "lock_file", "/run/lock/id3-library-analyzer.lock"
+    )
+    lock = acquire_scan_lock(lock_path)
+    try:
+        print(
+            "LOCK SCANNER ACQUISITO | PID:",
+            os.getpid(),
+            flush=True
+        )
+        return _run_scan_locked(config)
+    finally:
+        import fcntl
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+        print("LOCK SCANNER RILASCIATO", flush=True)
