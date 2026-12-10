@@ -149,6 +149,48 @@ class ScanSafetyTests(unittest.TestCase):
         self.assertEqual(row[0], "FAILED")
         self.assertIn("errore simulato", row[1])
 
+        reports = list(self.reports.glob("SCAN-ERROR-*.txt"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text()
+        self.assertIn("errore simulato", report_text)
+        self.assertIn("RUN ID: ", report_text)
+        self.assertNotIn(r"\\n", report_text)
+        self.assertGreaterEqual(len(report_text.splitlines()), 8)
+
+    def test_sigterm_marks_run_failed_and_writes_report(self):
+        import os
+        import signal
+
+        root = self.base / "lib"
+        root.mkdir()
+        original_handler = signal.getsignal(signal.SIGTERM)
+
+        def terminate_scan(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        with patch(
+            "id3_analyzer.scanner.os.walk",
+            side_effect=terminate_scan
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SIGTERM"):
+                self.scan([("ERICK1", root)])
+
+        with sqlite3.connect(self.db) as con:
+            row = con.execute(
+                "SELECT status,detail FROM scan_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+        self.assertEqual(row[0], "FAILED")
+        self.assertIn("SIGTERM", row[1])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), original_handler)
+
+        reports = list(self.reports.glob("SCAN-ERROR-*.txt"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text()
+        self.assertIn("SIGTERM", report_text)
+        self.assertNotIn(r"\\n", report_text)
+        self.assertGreaterEqual(len(report_text.splitlines()), 8)
+
     def test_legacy_scan_runs_schema_migrates(self):
         with sqlite3.connect(self.db) as con:
             con.execute("""

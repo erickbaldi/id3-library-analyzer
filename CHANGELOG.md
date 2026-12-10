@@ -49,3 +49,10 @@
 - 64 Recording MBID applicati e verificati.
 - Database aggiornato senza riscrivere gli MP3 durante
   l'aggiornamento dell'inventario.
+
+## 0.4.0 - 2026-12-10
+### Added
+- Report diagnostico anche in caso di errore o interruzione.
+- Gestione controllata dei segnali SIGTERM e SIGINT.
+- Segnalazione delle scansioni precedenti rimaste RUNNING.
+- Test di regressione per interruzione e report di errore.

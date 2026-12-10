@@ -1,10 +1,14 @@
 import os
 import json
+import signal
 import sqlite3
 import time
 from pathlib import Path
 from collections import Counter
 from mutagen.id3 import ID3, ID3NoHeaderError
+
+class ScanInterrupted(RuntimeError):
+    pass
 
 FIELDS = {
     "TIT2": "title", "TPE1": "artist", "TPE2": "album_artist",
@@ -192,6 +196,17 @@ def run_scan(config):
     report_dir.mkdir(parents=True, exist_ok=True)
 
     con = init_db(db_path)
+
+    # Le vecchie RUNNING vengono segnalate, mai corrette automaticamente.
+    previous_runs = con.execute(
+        "SELECT id,started FROM scan_runs WHERE status='RUNNING'"
+    ).fetchall()
+    for previous_id, previous_started in previous_runs:
+        print(
+            "ATTENZIONE: SCANSIONE PRECEDENTE RUNNING:",
+            previous_id, previous_started, flush=True
+        )
+
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     run_id = con.execute(
         "INSERT INTO scan_runs(started) VALUES(?)", (started,)
@@ -203,8 +218,20 @@ def run_scan(config):
     completed_libraries = []
     incomplete_libraries = []
     started_at = time.time()
+    previous_signal_handlers = {}
+
+    def handle_scan_signal(signum, frame):
+        try:
+            signal_name = signal.Signals(signum).name
+        except ValueError:
+            signal_name = str(signum)
+        raise ScanInterrupted("Interruzione ricevuta: " + signal_name)
 
     try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous_signal_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, handle_scan_signal)
+
         for lib in libraries:
             root = Path(lib["path"])
             library_name = lib["name"]
@@ -451,7 +478,46 @@ def run_scan(config):
             con.commit()
         except Exception:
             con.rollback()
+
+        # Report diagnostico indipendente dal report di audit finale.
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            failure_report = report_dir / (
+                f"SCAN-ERROR-{stamp}-RUN-{run_id}.txt"
+            )
+            with failure_report.open("w", encoding="utf-8") as out:
+                out.write("ID3 LIBRARY ANALYZER - SCANSIONE INTERROTTA/ERRORE\n")
+                out.write(f"RUN ID: {run_id}\n")
+                out.write(f"INIZIO: {started}\n")
+                out.write(
+                    "FINE: " + time.strftime("%Y-%m-%d %H:%M:%S") + "\n"
+                )
+                out.write(
+                    f"ECCEZIONE: {type(exc).__name__}: {exc}\n"
+                )
+                out.write(f"NUOVI/MODIFICATI: {scanned}\n")
+                out.write(f"INVARIATI: {skipped}\n")
+                out.write(f"ERRORI: {errors}\n")
+                out.write(
+                    "LIBRERIE COMPLETE: "
+                    + ", ".join(completed_libraries) + "\n"
+                )
+                out.write(
+                    "LIBRERIE INCOMPLETE: "
+                    + ", ".join(incomplete_libraries) + "\n"
+                )
+                out.write(
+                    f"DURATA SEC: {time.time() - started_at:.1f}\n"
+                )
+            print("REPORT ERRORE:", failure_report, flush=True)
+        except Exception as report_exc:
+            print(
+                "ERRORE SCRITTURA REPORT:",
+                str(report_exc)[:500], flush=True
+            )
         raise
 
     finally:
+        for sig, old_handler in previous_signal_handlers.items():
+            signal.signal(sig, old_handler)
         con.close()
