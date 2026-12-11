@@ -1,4 +1,5 @@
 import os
+import uuid
 import json
 import signal
 import sqlite3
@@ -62,6 +63,32 @@ def safe_frame_value(frame):
         metadata["data_length"] = len(data)
 
     return metadata
+
+MBID_FIELDS = {
+    "musicbrainzalbumid",
+    "musicbrainzartistid",
+    "musicbrainzalbumartistid",
+    "musicbrainzreleasegroupid",
+    "musicbrainzreleasetrackid",
+    "musicbrainzrecordingid",
+}
+
+def has_musicbrainz_id(custom):
+    """True solo se esiste almeno un MBID UUID riconosciuto e valido."""
+    for key, value in custom.items():
+        if "".join(ch for ch in str(key).casefold() if ch.isalnum()) not in MBID_FIELDS:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            candidate = str(item).strip()
+            try:
+                parsed = uuid.UUID(candidate)
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if str(parsed) == candidate.lower():
+                return True
+    return False
+
 
 def inspect_mp3(path):
     result = {v: "" for v in FIELDS.values()}
@@ -134,7 +161,7 @@ def inspect_mp3(path):
         anomalies.append("MISSING_ALBUM_ARTIST")
     if not result["date"]:
         anomalies.append("MISSING_TDRC")
-    if not custom:
+    if not has_musicbrainz_id(custom):
         anomalies.append("NO_TXXX_MUSICBRAINZ_DATA")
 
     return {

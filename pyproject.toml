@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "id3-library-analyzer"
-version = "0.5.0"
+version = "0.6.0"
 description = "Read-only ID3 audit and controlled MusicBrainz normalization"
 requires-python = ">=3.10"
 dependencies = ["mutagen>=1.47,<2"]

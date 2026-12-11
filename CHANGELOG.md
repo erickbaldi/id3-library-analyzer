@@ -1,3 +1,14 @@
+## 0.6.0 - 2026-12-11
+
+### Fixed
+- Rilevamento MBID basato su UUID validi e chiavi MusicBrainz riconosciute.
+- Le informazioni TXXX generiche e i DiscID non vengono più considerati MBID.
+- Riconoscimento delle varianti storiche delle chiavi MusicBrainz.
+- Preservata la lettura del Recording MBID da UFID MusicBrainz.
+
+### Tests
+- Suite automatica: 23 test superati.
+
 ## 0.5.0 - 2026-12-10
 
 ### Added
