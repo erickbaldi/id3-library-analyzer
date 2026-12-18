@@ -1,0 +1,21 @@
+{
+  "database": "/PATH/TO/DATA/library.sqlite3",
+  "report_dir": "/PATH/TO/REPORTS",
+  "backup_dir": "/PATH/TO/RECOVERY",
+  "usb_mount": "/PATH/TO/USB",
+  "libraries": [
+    {
+      "name": "LIBRARY1",
+      "path": "/PATH/TO/LIBRARY1",
+      "source": "//SERVER/SHARE1"
+    },
+    {
+      "name": "LIBRARY2",
+      "path": "/PATH/TO/LIBRARY2",
+      "source": "//SERVER/SHARE2"
+    }
+  ],
+  "excluded_dirs": ["rollback", "staging"],
+  "read_only": true,
+  "require_mount": true
+}

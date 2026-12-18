@@ -9,6 +9,7 @@ data/
 # Configurazioni locali e segreti
 config/*.json
 !config/library.example.json
+!config/batch.example.json
 .env
 .env.*
 *.ini
